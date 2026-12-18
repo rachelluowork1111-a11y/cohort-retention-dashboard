@@ -2,65 +2,76 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-from datetime import datetime, timedelta
 
-st.set_page_config(page_title="E-commerce Cohort Analysis", layout="wide")
-st.title("E-Commerce Cohort Retention Analysis (Synthetic Dataset)")
+st.set_page_config(page_title="Cohort Retention Dashboard", layout="wide")
 
-np.random.seed(42)
-n_customers = 800
-start_date = datetime(2024, 1, 1)
+@st.cache_data
+def generate_cohort_data():
+    np.random.seed(42)
+    cohort_months = pd.date_range(start="2024-01-01", end="2024-12-01", freq="MS")
+    n_cohorts = len(cohort_months)
+    max_lag = 9
+    retention = np.zeros((n_cohorts, max_lag + 1))
 
-customers = []
-orders = []
+    for i in range(n_cohorts):
+        retention[i, 0] = 1.0
+        for lag in range(1, max_lag + 1):
+            if i + lag < n_cohorts:
+                base = 0.35 - lag * 0.035
+                retention[i, lag] = np.clip(base + np.random.normal(0, 0.04), 0, 1)
+            else:
+                retention[i, lag] = np.nan
+    return cohort_months, retention_matrix
 
-for cid in range(1, n_customers + 1):
-    first_day = start_date + timedelta(days=np.random.randint(0, 365))
-    channel = np.random.choice(["Google", "Facebook", "TikTok", "Referral"])
-    customers.append({"customer_id": cid, "first_order_date": first_day, "channel": channel})
+cohort_months, retention_matrix = generate_cohort_data()
 
-    orders.append({
-        "customer_id": cid,
-        "order_date": first_day,
-        "revenue": round(np.random.uniform(80, 500), 2)
-    })
-    repeat_count = np.random.poisson(1.2)
-    for _ in range(repeat_count):
-        gap_days = np.random.randint(30, 270)
-        od = first_day + timedelta(days=gap_days)
-        if od <= datetime(2024, 12, 31):
-            orders.append({
-                "customer_id": cid,
-                "order_date": od,
-                "revenue": round(np.random.uniform(50, 400), 2)
-            })
+# 標題與說明
+st.title("E‑commerce Cohort Retention Analysis")
+st.markdown("""
+This dashboard analyzes repeat-purchase customer cohort retention using synthetic e-commerce data.
+Each row = customer cohort (grouped by their first purchase month).
+Each column = months after the first purchase.
+Retention rate = percentage of customers coming back to buy again.
+""")
 
-df_cust = pd.DataFrame(customers)
-df_order = pd.DataFrame(orders)
+# KPI 卡片
+col_kpi1, col_kpi2, col_kpi3 = st.columns(3)
+avg_ret = np.nanmean(retention_matrix[:,1:])
+with col_kpi1:
+    st.metric("Total Cohorts", len(cohort_months))
+with col_kpi2:
+    st.metric("Average Retention (M1+)", f"{avg_ret:.1%}")
+with col_kpi3:
+    st.metric("Tracking Window", "0–9 months")
 
-df_cust["cohort_month"] = df_cust["first_order_date"].dt.to_period("M")
-df_order["order_month"] = df_order["order_date"].dt.to_period("M")
-
-df = df_order.merge(df_cust[["customer_id", "cohort_month"]], on="customer_id")
-df["cohort_index"] = (df["order_month"] - df["cohort_month"]).apply(lambda x: x.n)
-
-cohort_sizes = df_cust.groupby("cohort_month")["customer_id"].nunique()
-retention = df.groupby(["cohort_month", "cohort_index"])["customer_id"].nunique().unstack()
-retention_rate = retention.div(cohort_sizes, axis=0)
-
+# 熱圖
 st.subheader("Cohort Retention Heatmap")
-fig, ax = plt.subplots(figsize=(10, 6))
-im = ax.imshow(retention_rate, cmap="Blues")
-ax.set_xticks(np.arange(retention_rate.shape[1]))
-ax.set_xticklabels(retention_rate.columns)
-ax.set_yticks(np.arange(retention_rate.shape[0]))
-ax.set_yticklabels(retention_rate.index)
-plt.colorbar(im, label="Retention Rate")
-plt.title("Cohort Retention Rate")
+fig, ax = plt.subplots(figsize=(9, 6))
+im = ax.imshow(retention_matrix, cmap="Blues", vmin=0, vmax=1)
+
+ax.set_yticks(np.arange(len(cohort_months)))
+ax.set_yticklabels([d.strftime("%Y-%m") for d in cohort_months])
+ax.set_xticks(np.arange(retention_matrix.shape[1]))
+ax.set_xticklabels([f"M{m}" for m in range(retention_matrix.shape[1])])
+ax.set_xlabel("Months Since First Purchase")
+ax.set_ylabel("Cohort (First Purchase Month)")
+
+for i in range(retention_matrix.shape[0]):
+    for j in range(retention_matrix.shape[1]):
+        val = retention_matrix[i, j]
+        if not np.isnan(val):
+            ax.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=7)
+
+cbar = ax.figure.colorbar(im, ax=ax)
+cbar.set_label("Retention Rate")
 plt.tight_layout()
 st.pyplot(fig)
 
+# 留存表格
 st.subheader("Retention Rate Table")
-st.dataframe(retention_rate.round(3))
-
-st.caption("Data note: Fully synthetic e-commerce data, no real customer records.")
+df_ret = pd.DataFrame(
+    retention_matrix,
+    index=[d.strftime("%Y-%m") for d in cohort_months],
+    columns=[f"M{m}" for m in range(retention_matrix.shape[1])]
+)
+st.dataframe(df_ret.style.format("{:.2f}"), use_container_width=False)
