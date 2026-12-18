@@ -21,7 +21,7 @@ def generate_cohort_data():
                 retention[i, lag] = np.clip(base + np.random.normal(0, 0.04), 0, 1)
             else:
                 retention[i, lag] = np.nan
-    return cohort_months, retention_matrix
+    return cohort_months, retention
 
 cohort_months, retention_matrix = generate_cohort_data()
 
