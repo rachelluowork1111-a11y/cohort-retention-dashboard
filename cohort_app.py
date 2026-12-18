@@ -1,77 +1,252 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
+from __future__ import annotations
 
-st.set_page_config(page_title="Cohort Retention Dashboard", layout="wide")
+import sys
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from seed_data import generate_synthetic_data  # noqa: E402
+
+st.set_page_config(page_title="Cohort Retention | Synthetic Portfolio", layout="wide")
+
 
 @st.cache_data
-def generate_cohort_data():
-    np.random.seed(42)
-    cohort_months = pd.date_range(start="2024-01-01", end="2024-12-01", freq="MS")
-    n_cohorts = len(cohort_months)
-    max_lag = 9
-    retention = np.zeros((n_cohorts, max_lag + 1))
+def load_data() -> tuple[pd.DataFrame, pd.DataFrame]:
+    return generate_synthetic_data()
 
-    for i in range(n_cohorts):
-        retention[i, 0] = 1.0
-        for lag in range(1, max_lag + 1):
-            if i + lag < n_cohorts:
-                base = 0.35 - lag * 0.035
-                retention[i, lag] = np.clip(base + np.random.normal(0, 0.04), 0, 1)
-            else:
-                retention[i, lag] = np.nan
-    return cohort_months, retention
 
-cohort_months, retention_matrix = generate_cohort_data()
+def build_cohort_metrics(
+    customers: pd.DataFrame, orders: pd.DataFrame
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    cohort_data = customers.copy()
+    cohort_data["cohort_month"] = pd.to_datetime(cohort_data["first_order_date"]).dt.to_period("M")
+    cohort_sizes = cohort_data.groupby("cohort_month")["customer_id"].nunique()
+    eligible_orders = orders.loc[~orders["refund_flag"]].merge(
+        cohort_data[["customer_id", "cohort_month", "acquisition_channel"]],
+        on="customer_id",
+        how="inner",
+        validate="many_to_one",
+    )
+    eligible_orders["order_month"] = pd.to_datetime(eligible_orders["order_date"]).dt.to_period("M")
+    eligible_orders["cohort_index"] = (
+        eligible_orders["order_month"].map(lambda month: month.ordinal)
+        - eligible_orders["cohort_month"].map(lambda month: month.ordinal)
+    )
+    activity = eligible_orders.groupby(["cohort_month", "cohort_index"])["customer_id"].nunique()
+    channel_activity = eligible_orders.groupby(
+        ["acquisition_channel", "cohort_month", "cohort_index"]
+    )["customer_id"].nunique()
+    max_index = int(
+        (pd.to_datetime(orders["order_date"]).dt.to_period("M").max().ordinal - cohort_sizes.index.min().ordinal)
+    )
+    max_index = max(0, max_index)
+    latest_order_month = pd.to_datetime(orders["order_date"]).dt.to_period("M").max()
 
-# 標題與說明
-st.title("E‑commerce Cohort Retention Analysis")
-st.markdown("""
-This dashboard analyzes repeat-purchase customer cohort retention using synthetic e-commerce data.
-Each row = customer cohort (grouped by their first purchase month).
-Each column = months after the first purchase.
-Retention rate = percentage of customers coming back to buy again.
-""")
+    retention = pd.DataFrame(
+        np.nan,
+        index=cohort_sizes.index,
+        columns=range(max_index + 1),
+        dtype=float,
+    )
+    customer_counts = pd.DataFrame(
+        np.nan,
+        index=cohort_sizes.index,
+        columns=range(max_index + 1),
+        dtype=float,
+    )
+    for cohort_month, size in cohort_sizes.items():
+        for index in range(max_index + 1):
+            if cohort_month + index > latest_order_month:
+                break
+            count = int(activity.get((cohort_month, index), 0))
+            customer_counts.loc[cohort_month, index] = count
+            retention.loc[cohort_month, index] = count / size
 
-# KPI 卡片
-col_kpi1, col_kpi2, col_kpi3 = st.columns(3)
-avg_ret = np.nanmean(retention_matrix[:,1:])
-with col_kpi1:
-    st.metric("Total Cohorts", len(cohort_months))
-with col_kpi2:
-    st.metric("Average Retention (M1+)", f"{avg_ret:.1%}")
-with col_kpi3:
-    st.metric("Tracking Window", "0–9 months")
+    summary_rows: list[dict[str, object]] = []
+    for (cohort_month, channel), segment_customers in cohort_data.groupby(
+        ["cohort_month", "acquisition_channel"]
+    ):
+        segment_ids = set(segment_customers["customer_id"])
+        size = len(segment_ids)
+        cohort_activity = eligible_orders.loc[
+            (eligible_orders["cohort_month"] == cohort_month)
+            & (eligible_orders["customer_id"].isin(segment_ids))
+        ]
+        returning = int(
+            cohort_activity.loc[cohort_activity["cohort_index"] > 0, "customer_id"].nunique()
+        )
+        total_revenue = float(cohort_activity["revenue"].sum())
+        summary_rows.append(
+            {
+                "Cohort month": str(cohort_month),
+                "Acquisition channel": str(channel),
+                "Customers": size,
+                "Returning customers": returning,
+                "M1 retention": int(channel_activity.get((channel, cohort_month, 1), 0)) / size,
+                "Cumulative ARPU": total_revenue / size,
+            }
+        )
+    summary = pd.DataFrame(summary_rows)
 
-# 熱圖
-st.subheader("Cohort Retention Heatmap")
-fig, ax = plt.subplots(figsize=(9, 6))
-im = ax.imshow(retention_matrix, cmap="Blues", vmin=0, vmax=1)
+    channel_retention = pd.DataFrame(
+        np.nan,
+        index=sorted(cohort_data["acquisition_channel"].unique()),
+        columns=range(max_index + 1),
+        dtype=float,
+    )
+    for channel in channel_retention.index:
+        channel_cohorts = cohort_data.loc[
+            cohort_data["acquisition_channel"] == channel
+        ].groupby("cohort_month")["customer_id"].nunique()
+        for index in range(max_index + 1):
+            eligible_cohorts = [
+                month
+                for month in channel_cohorts.index
+                if month + index <= latest_order_month
+            ]
+            denominator = sum(int(channel_cohorts.loc[month]) for month in eligible_cohorts)
+            numerator = sum(
+                int(channel_activity.get((channel, month, index), 0))
+                for month in eligible_cohorts
+            )
+            if denominator:
+                channel_retention.loc[channel, index] = numerator / denominator
 
-ax.set_yticks(np.arange(len(cohort_months)))
-ax.set_yticklabels([d.strftime("%Y-%m") for d in cohort_months])
-ax.set_xticks(np.arange(retention_matrix.shape[1]))
-ax.set_xticklabels([f"M{m}" for m in range(retention_matrix.shape[1])])
-ax.set_xlabel("Months Since First Purchase")
-ax.set_ylabel("Cohort (First Purchase Month)")
+    return retention, customer_counts, summary, channel_retention
 
-for i in range(retention_matrix.shape[0]):
-    for j in range(retention_matrix.shape[1]):
-        val = retention_matrix[i, j]
-        if not np.isnan(val):
-            ax.text(j, i, f"{val:.2f}", ha="center", va="center", fontsize=7)
 
-cbar = ax.figure.colorbar(im, ax=ax)
-cbar.set_label("Retention Rate")
-plt.tight_layout()
-st.pyplot(fig)
+def contrast_text_color(rgba: tuple[float, float, float, float]) -> str:
+    rgb = np.asarray(rgba[:3])
+    linear_rgb = np.where(
+        rgb <= 0.04045,
+        rgb / 12.92,
+        ((rgb + 0.055) / 1.055) ** 2.4,
+    )
+    luminance = float(np.dot(linear_rgb, [0.2126, 0.7152, 0.0722]))
+    black_contrast = (luminance + 0.05) / 0.05
+    white_contrast = 1.05 / (luminance + 0.05)
+    return "black" if black_contrast >= white_contrast else "white"
 
-# 留存表格
-st.subheader("Retention Rate Table")
-df_ret = pd.DataFrame(
-    retention_matrix,
-    index=[d.strftime("%Y-%m") for d in cohort_months],
-    columns=[f"M{m}" for m in range(retention_matrix.shape[1])]
+
+customers, orders = load_data()
+retention, customer_counts, summary, channel_retention = build_cohort_metrics(
+    customers, orders
 )
-st.dataframe(df_ret.style.format("{:.2f}"), use_container_width=False)
+
+st.title("Cohort Retention Analysis")
+st.caption(
+    "This dashboard uses synthetic e-commerce order data to demonstrate cohort retention "
+    "analysis, no real customer data is included."
+)
+st.info(
+    "**Definitions:** Cohort Month is the customer's first-order month (Cohort 0). "
+    "Cohort Index is Order Month minus Cohort Month. Fully refunded orders are excluded "
+    "from retention, returning-customer, and revenue calculations."
+)
+
+with st.sidebar:
+    st.header("Display options")
+    show_small_cells = st.toggle(
+        "Show cells with fewer than 30 customers",
+        value=False,
+        help="When off, cohort cells with fewer than 30 active customers are hidden.",
+    )
+
+valid_orders = orders.loc[~orders["refund_flag"]]
+total_customers = customers["customer_id"].nunique()
+returning_count = int(summary["Returning customers"].sum())
+cumulative_arpu_value = float(valid_orders["revenue"].sum() / total_customers)
+col1, col2, col3 = st.columns(3)
+col1.metric("Customers in cohorts", f"{total_customers:,}")
+col2.metric("Returning customers", f"{returning_count:,}")
+col3.metric("Cumulative ARPU (demo units)", f"{cumulative_arpu_value:,.2f}")
+
+st.subheader("Cohort retention heatmap")
+st.caption(
+    "Each cell shows the share of the cohort with at least one non-refunded order "
+    "in that cohort month. Cell counts are distinct active customers."
+)
+display_retention = retention.copy()
+if not show_small_cells:
+    display_retention = display_retention.mask(customer_counts < 30)
+
+fig, ax = plt.subplots(
+    figsize=(min(18, max(9, len(display_retention.columns) * 0.62)), max(5, len(display_retention) * 0.34))
+)
+cmap = plt.colormaps["Blues"].copy()
+cmap.set_bad("#f2f4f7")
+image = ax.imshow(
+    np.ma.masked_invalid(display_retention.to_numpy()),
+    aspect="auto",
+    interpolation="nearest",
+    cmap=cmap,
+    vmin=0,
+    vmax=1,
+)
+ax.set_yticks(range(len(display_retention.index)))
+ax.set_yticklabels([str(month) for month in display_retention.index])
+ax.set_xticks(range(len(display_retention.columns)))
+ax.set_xticklabels([f"M{index}" for index in display_retention.columns])
+ax.set_xlabel("Months since first order")
+ax.set_ylabel("Cohort month")
+for row in range(len(display_retention.index)):
+    for column in range(len(display_retention.columns)):
+        value = display_retention.iloc[row, column]
+        count = customer_counts.iloc[row, column]
+        if pd.isna(value) or pd.isna(count):
+            continue
+        text_color = contrast_text_color(cmap(float(value)))
+        ax.text(
+            column,
+            row,
+            f"{value:.0%}\n(n={int(count)})",
+            ha="center",
+            va="center",
+            fontsize=7,
+            color=text_color,
+        )
+fig.colorbar(image, ax=ax, label="Retention rate", fraction=0.025, pad=0.02)
+fig.tight_layout()
+st.pyplot(fig, width="stretch")
+plt.close(fig)
+if not show_small_cells:
+    st.caption("Cells with fewer than 30 active customers are hidden; enable the sidebar toggle to show them.")
+
+st.subheader("Retention by acquisition channel")
+fig, ax = plt.subplots(figsize=(10, 4.5))
+for channel, values in channel_retention.iterrows():
+    ax.plot(
+        list(values.index),
+        values.to_numpy(),
+        marker="o",
+        linewidth=2,
+        markersize=4,
+        label=channel,
+    )
+ax.set_xlabel("Months since first order")
+ax.set_ylabel("Weighted customer retention")
+ax.set_ylim(0, 1.02)
+ax.set_xticks(list(channel_retention.columns))
+ax.set_xticklabels([f"M{index}" for index in channel_retention.columns])
+ax.grid(axis="y", alpha=0.25)
+ax.legend(ncol=2, frameon=False)
+fig.tight_layout()
+st.pyplot(fig, width="stretch")
+plt.close(fig)
+
+st.subheader("Cohort summary")
+st.dataframe(
+    summary.style.format(
+        {"M1 retention": "{:.1%}", "Cumulative ARPU": "{:,.2f}"}
+    ),
+    width="stretch",
+    hide_index=True,
+)
+st.caption(
+    "Cumulative ARPU is non-refunded revenue per customer acquired in that cohort, "
+    "through the latest available synthetic transaction."
+)
